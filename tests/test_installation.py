@@ -1,5 +1,6 @@
 """Exercise installation verification with fake binaries, never a real runner."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,7 @@ class InstallationTests(unittest.TestCase):
             "TARGET_VERSION": "v0.60.6",
             "INSTALL_DIR": str(self.installed),
             "USE_EXISTING": "false",
+            "REQUESTED_INSTALL_DIR": "",
             "GITHUB_PATH": str(self.root / "github-path"),
             "GITHUB_OUTPUT": str(self.root / "github-output"),
             "GITHUB_ACTION_PATH": str(ACTION.resolve().parent),
@@ -57,8 +59,14 @@ class InstallationTests(unittest.TestCase):
         ).replace(
             "${{ inputs.install-dir }}", install_dir if install_dir is not None else str(self.installed)
         )
+        env = dict(self.env)
+        if name == "Resolve install directory":
+            env["REQUESTED_INSTALL_DIR"] = install_dir if install_dir is not None else str(self.installed)
+        if name == "Verify installation":
+            binary = Path(env["INSTALL_DIR"]) / "wfctl"
+            env["RELEASE_SHA"] = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.exists() else ""
         result = subprocess.run(
-            ["/bin/bash", "-c", script], env=self.env,
+            ["/bin/bash", "-c", script], env=env,
             cwd=self.root, capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(list(self.runner_temp.iterdir()), [], "Version capture leaked")
@@ -109,6 +117,41 @@ class InstallationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "v0.60.6")
+
+    def test_explicit_directory_is_literal_shell_data(self):
+        requested = self.root / 'literal $(touch PWNED) "quoted"'
+        result = self.run_step("Resolve install directory", install_dir=str(requested))
+        self.assertFalse((self.root / "PWNED").exists(), "install-dir interpreted as shell")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(requested.is_dir())
+        outputs = dict(line.split("=", 1) for line in Path(self.env["GITHUB_OUTPUT"]).read_text().splitlines())
+        self.assertEqual(outputs, {"install_dir": str(requested.resolve()), "use_sudo": "false"})
+
+    def test_install_directory_rejects_unrepresentable_path(self):
+        for invalid in ("a:b", "a\nb", "a\rb"):
+            with self.subTest(invalid=invalid):
+                Path(self.env["GITHUB_OUTPUT"]).unlink(missing_ok=True)
+                path = self.root / invalid
+                result = self.run_step("Resolve install directory", install_dir=str(path))
+                self.assertNotEqual(result.returncode, 0, "unsafe PATH entry accepted")
+                self.assertFalse(path.exists(), "unsafe directory was created")
+                self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+        # A physical path can contain an unsafe character even when the raw
+        # supplied symlink spelling is safe. In particular, preserve trailing LF
+        # across command substitution so it can be rejected rather than stripped.
+        for invalid in ("physical:", "physical\n", "physical\r"):
+            with self.subTest(physical=invalid):
+                Path(self.env["GITHUB_OUTPUT"]).unlink(missing_ok=True)
+                physical = self.root / invalid
+                physical.mkdir()
+                link = self.root / "link"
+                link.symlink_to(physical, target_is_directory=True)
+                try:
+                    result = self.run_step("Resolve install directory", install_dir=str(link))
+                    self.assertNotEqual(result.returncode, 0, "unsafe resolved PATH accepted")
+                    self.assertFalse(Path(self.env["GITHUB_OUTPUT"]).exists())
+                finally:
+                    link.unlink()
 
     def test_relative_install_directory_survives_later_working_directory(self):
         result = self.run_step("Resolve install directory", install_dir="tools/wfctl-bin")

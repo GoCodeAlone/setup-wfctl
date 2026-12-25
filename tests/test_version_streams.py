@@ -4,6 +4,7 @@ Only disposable shell fixtures execute. No release, network or cache service is
 used. Synthetic payloads reproduce the released CLI's stderr version contract.
 """
 
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -60,10 +61,12 @@ class VersionStreams(unittest.TestCase):
                "GITHUB_ACTION_PATH": str(ACTION.parent), "GITHUB_OUTPUT": str(self.output),
                "TARGET_VERSION": TARGET, "UPDATE_TIMEOUT_SECONDS": "1",
                "SKIP_UPDATE": "true" if skip_update else "false",
-               "REQUESTED_INSTALL_DIR": str(self.bin), "RESOLVED_INSTALL_DIR": str(self.bin),
+               "REQUESTED_INSTALL_DIR": "", "RESOLVED_INSTALL_DIR": str(self.bin),
                "INSTALL_DIR": str(install_dir or self.bin),
                "USE_EXISTING": "true" if use_existing else "false", "EVENTS": str(self.events),
                "STATE": str(self.root / "updated"), "LC_ALL": "C"}
+        binary = Path(env["INSTALL_DIR"]) / "wfctl"
+        env["RELEASE_SHA"] = hashlib.sha256(binary.read_bytes()).hexdigest() if binary.exists() else ""
         name = "Verify installation" if route == "final" else "Reuse or update existing wfctl"
         result = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script_named(name)],
                                 cwd=self.root, env=env, capture_output=True, timeout=5)

@@ -1,0 +1,85 @@
+name: Offline action tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Check runner capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          /bin/bash --version
+          python3 -I -B -S -c 'import sys; assert sys.version_info >= (3, 9), "Python 3.9 or newer required"'
+          if [ "${RUNNER_OS}" = Linux ]; then
+            command -v shellcheck >/dev/null || { echo '::error::Ubuntu runner must provide ShellCheck' >&2; exit 1; }
+          fi
+      - name: Validate action shell steps and helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -S - <<'PY'
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, 'tests')
+          from test_cache_integrity import action_steps
+
+          steps = action_steps()
+          source = Path('action.yml').read_text()
+          if not steps or len(steps) != len(re.findall(r'(?m)^      run:', source)):
+              raise SystemExit('action shell-step discovery was incomplete')
+          shellcheck = shutil.which('shellcheck')
+          if not shellcheck and os.environ['RUNNER_OS'] == 'Linux':
+              raise SystemExit('Ubuntu runner must provide ShellCheck')
+          for name, _, _, script in steps:
+              print(f'Checking action step: {name}', flush=True)
+              subprocess.run(['/bin/bash', '-n'], input=script, text=True, check=True)
+              if shellcheck:
+                  subprocess.run([shellcheck, '--shell=bash', '--severity=warning', '-'], input=script, text=True, check=True)
+          helpers = sorted(Path('scripts').glob('*.sh'))
+          if not helpers:
+              raise SystemExit('No shell helpers discovered')
+          for helper in helpers:
+              subprocess.run(['/bin/bash', '-n', str(helper)], check=True)
+              if shellcheck:
+                  subprocess.run([shellcheck, '--shell=bash', '--severity=warning', str(helper)], check=True)
+          if not shellcheck:
+              print('ShellCheck is not installed on this macOS runner; the Ubuntu gate requires it.')
+          PY
+      - name: Run all offline behavioral tests (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B -S - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover('tests')
+          expected = suite.countTestCases()
+          if expected < 66:
+              raise SystemExit(f'Offline test inventory unexpectedly incomplete: {expected} discovered; expected at least 66')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun != expected:
+              raise SystemExit('Offline test gate failed: failures, skips, or incomplete execution')
+          PY
