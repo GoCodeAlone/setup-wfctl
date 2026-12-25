@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ${{ github.token }}
   install-dir:
-    description: 'Directory to install wfctl into. When set, sudo is not used and the directory is appended to GITHUB_PATH. Defaults to /usr/local/bin (existing behavior).'
+    description: 'Directory to install a checksum-verified wfctl into. When set, existing binaries are not reused or self-updated, sudo is not used, and the directory is added to GITHUB_PATH. Defaults to /usr/local/bin (existing behavior).'
     required: false
     default: ''
   update-timeout-seconds:
@@ -18,7 +18,7 @@ inputs:
     required: false
     default: '300'
   skip-update:
-    description: 'Set to true to skip wfctl update attempts when an existing binary does not match the requested version.'
+    description: 'Set to true to skip wfctl update attempts when an existing binary does not match the requested version. Explicit install-dir always uses the verified release/cache instead.'
     required: false
     default: 'false'
   download-timeout-seconds:
@@ -37,9 +37,10 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        REQUESTED_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        if [ "${{ inputs.version }}" = "latest" ]; then
+        if [ "${REQUESTED_VERSION}" = "latest" ]; then
           curl_args=(-fsSL)
           if [ -n "${GH_TOKEN}" ]; then
             curl_args+=(-H "Authorization: Bearer ${GH_TOKEN}")
@@ -50,14 +51,19 @@ runs:
             sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' |
             head -n 1)
         else
-          VERSION="${{ inputs.version }}"
+          VERSION="${REQUESTED_VERSION}"
         fi
         if [ -z "${VERSION}" ]; then
           echo "::error::Unable to resolve wfctl version from GoCodeAlone/workflow releases" >&2
           exit 1
         fi
+        # A release tag becomes a cache directory component and URL segment.
+        if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+          echo "::error::Invalid wfctl release tag" >&2
+          exit 1
+        fi
         echo "Resolved wfctl version: ${VERSION}"
-        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+        printf 'version=%s\n' "${VERSION}" >> "$GITHUB_OUTPUT"
     - name: Determine OS and arch
       id: platform
       shell: bash
@@ -73,14 +79,25 @@ runs:
     - name: Resolve install directory
       id: install
       shell: bash
+      env:
+        REQUESTED_INSTALL_DIR: ${{ inputs.install-dir }}
       run: |
         set -euo pipefail
-        if [ -n "${{ inputs.install-dir }}" ]; then
-          INSTALL_DIR="${{ inputs.install-dir }}"
-          mkdir -p "${INSTALL_DIR}"
-          INSTALL_DIR="$(cd "${INSTALL_DIR}" && pwd -P)"
-          echo "install_dir=${INSTALL_DIR}" >> "$GITHUB_OUTPUT"
-          echo "use_sudo=false" >> "$GITHUB_OUTPUT"
+        if [ -n "${REQUESTED_INSTALL_DIR}" ]; then
+          case "${REQUESTED_INSTALL_DIR}" in *:*|*$'\r'*|*$'\n'*)
+            echo "::error::Explicit wfctl install directory must be a single PATH entry" >&2
+            exit 1 ;;
+          esac
+          mkdir -p -- "${REQUESTED_INSTALL_DIR}"
+          # Preserve a trailing newline in the physical directory name through
+          # command substitution, so it cannot masquerade as a different path.
+          INSTALL_DIR="$(cd -P -- "${REQUESTED_INSTALL_DIR}" && printf '%s.' "$PWD")"
+          INSTALL_DIR="${INSTALL_DIR%.}"
+          case "${INSTALL_DIR}" in *:*|*$'\r'*|*$'\n'*)
+            echo "::error::Resolved wfctl install directory must be a single PATH entry" >&2
+            exit 1 ;;
+          esac
+          printf 'install_dir=%s\nuse_sudo=false\n' "${INSTALL_DIR}" >> "$GITHUB_OUTPUT"
         else
           echo "install_dir=/usr/local/bin" >> "$GITHUB_OUTPUT"
           echo "use_sudo=true" >> "$GITHUB_OUTPUT"
@@ -88,11 +105,19 @@ runs:
     - name: Resolve cache path
       id: cache-path
       shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        OS: ${{ steps.platform.outputs.os }}
+        ARCH: ${{ steps.platform.outputs.arch }}
       run: |
+        set -euo pipefail
         CACHE_ROOT="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP}}/setup-wfctl"
-        CACHE_DIR="${CACHE_ROOT}/${{ steps.version.outputs.version }}/${{ steps.platform.outputs.os }}-${{ steps.platform.outputs.arch }}"
-        echo "dir=${CACHE_DIR}" >> "$GITHUB_OUTPUT"
-        echo "bin=${CACHE_DIR}/wfctl" >> "$GITHUB_OUTPUT"
+        CACHE_DIR="${CACHE_ROOT}/${VERSION}/${OS}-${ARCH}"
+        case "${CACHE_DIR}" in *$'\r'*|*$'\n'*)
+          echo "::error::wfctl cache path must be a single line" >&2
+          exit 1 ;;
+        esac
+        printf 'dir=%s\nbin=%s/wfctl\n' "${CACHE_DIR}" "${CACHE_DIR}" >> "$GITHUB_OUTPUT"
     - name: Reuse or update existing wfctl
       id: existing
       shell: bash
@@ -101,9 +126,17 @@ runs:
         UPDATE_TIMEOUT_SECONDS: ${{ inputs.update-timeout-seconds }}
         SKIP_UPDATE: ${{ inputs.skip-update }}
         REQUESTED_INSTALL_DIR: ${{ inputs.install-dir }}
-        RESOLVED_INSTALL_DIR: ${{ steps.install.outputs.install_dir }}
       run: |
         set -euo pipefail
+
+        # Explicit install-dir is an installation authority, not a PATH hint.
+        # Do not even execute existing binaries: only release/cache bytes with
+        # the selected platform checksum may enter this installation path.
+        if [ -n "${REQUESTED_INSTALL_DIR}" ]; then
+          echo "Explicit install-dir requested; using verified wfctl ${TARGET_VERSION} release/cache."
+          echo "use_existing=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
 
         source "${GITHUB_ACTION_PATH}/scripts/read-version.sh"
         current_version() {
@@ -141,16 +174,6 @@ runs:
           exit 0
         fi
 
-        if [ -n "${REQUESTED_INSTALL_DIR}" ]; then
-          existing_dir="$(cd "$(dirname "${existing_wfctl}")" && pwd -P)"
-          install_dir="$(mkdir -p "${RESOLVED_INSTALL_DIR}" && cd "${RESOLVED_INSTALL_DIR}" && pwd -P)"
-          if [ "${existing_dir}" != "${install_dir}" ]; then
-            echo "Found wfctl ${existing_version:-unknown} at ${existing_wfctl}; requested install-dir is ${install_dir}, so skipping update of unrelated PATH binary."
-            echo "use_existing=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-        fi
-
         if [ ! -w "${existing_wfctl}" ] || [ ! -w "$(dirname "${existing_wfctl}")" ]; then
           echo "Found wfctl ${existing_version:-unknown} at ${existing_wfctl}, but it is not writable by this runner; using release download for ${TARGET_VERSION}."
           echo "use_existing=false" >> "$GITHUB_OUTPUT"
@@ -181,24 +204,29 @@ runs:
         path: ${{ steps.cache-path.outputs.dir }}
         key: wfctl-${{ steps.version.outputs.version }}-${{ steps.platform.outputs.os }}-${{ steps.platform.outputs.arch }}
     - name: Download wfctl
+      id: download
       if: steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+        OS: ${{ steps.platform.outputs.os }}
+        ARCH: ${{ steps.platform.outputs.arch }}
+        CACHE_DIR: ${{ steps.cache-path.outputs.dir }}
+        CACHE_BIN: ${{ steps.cache-path.outputs.bin }}
         CURL_CONNECT_TIMEOUT_SECONDS: ${{ inputs.download-connect-timeout-seconds }}
         CURL_MAX_TIME_SECONDS: ${{ inputs.download-timeout-seconds }}
       run: |
         set -euo pipefail
-        VERSION="${{ steps.version.outputs.version }}"
-        OS="${{ steps.platform.outputs.os }}"
-        ARCH="${{ steps.platform.outputs.arch }}"
-        CACHE_DIR="${{ steps.cache-path.outputs.dir }}"
-        CACHE_BIN="${{ steps.cache-path.outputs.bin }}"
+        source "${GITHUB_ACTION_PATH}/scripts/verify-sha256.sh"
         # Release assets use hyphen separators and are bare binaries (no .tar.gz)
         ASSET="wfctl-${OS}-${ARCH}"
         URL="https://github.com/GoCodeAlone/workflow/releases/download/${VERSION}/${ASSET}"
         CHECKSUMS_URL="https://github.com/GoCodeAlone/workflow/releases/download/${VERSION}/checksums.txt"
         echo "Downloading wfctl ${VERSION} for ${OS}/${ARCH}..."
+        DOWNLOAD_DIR="$(mktemp -d "${RUNNER_TEMP:?}/setup-wfctl-download.XXXXXX")"
+        CACHE_STAGE=""
+        trap 'if [ -n "${CACHE_STAGE}" ]; then rm -f -- "${CACHE_STAGE}"; fi; rm -rf -- "${DOWNLOAD_DIR}"' EXIT
         curl_args=(
           --fail
           --show-error
@@ -210,27 +238,24 @@ runs:
         if [ -n "${GH_TOKEN}" ]; then
           curl_args+=(-H "Authorization: token ${GH_TOKEN}")
         fi
-        curl "${curl_args[@]}" "${CHECKSUMS_URL}" -o /tmp/wfctl-checksums.txt
-        expected_sha="$(awk -v asset="${ASSET}" '$2 == asset {print $1}' /tmp/wfctl-checksums.txt)"
-        if [ -z "${expected_sha}" ]; then
-          echo "::error::checksums.txt does not list ${ASSET} for ${VERSION}" >&2
+        curl "${curl_args[@]}" "${CHECKSUMS_URL}" -o "${DOWNLOAD_DIR}/checksums.txt"
+        expected_sha="$(wfctl_release_sha256 "${DOWNLOAD_DIR}/checksums.txt" "${ASSET}")"
+        curl "${curl_args[@]}" "${URL}" -o "${DOWNLOAD_DIR}/wfctl"
+        wfctl_verify_sha256 "${DOWNLOAD_DIR}/wfctl" "${expected_sha}" "wfctl checksum mismatch"
+        mkdir -p -- "${CACHE_DIR}"
+        CACHE_STAGE="$(mktemp "${CACHE_DIR}/.setup-wfctl-cache.XXXXXX")"
+        install -m 0755 -- "${DOWNLOAD_DIR}/wfctl" "${CACHE_STAGE}"
+        wfctl_verify_sha256 "${CACHE_STAGE}" "${expected_sha}" "wfctl cache copy checksum mismatch"
+        if [ -L "${CACHE_BIN}" ] || { [ -e "${CACHE_BIN}" ] && [ ! -f "${CACHE_BIN}" ]; }; then
+          echo "::error::wfctl cache target must be a regular file or absent, not a symlink" >&2
           exit 1
         fi
-        curl "${curl_args[@]}" "${URL}" -o /tmp/wfctl
-        if command -v sha256sum >/dev/null 2>&1; then
-          actual_sha="$(sha256sum /tmp/wfctl | awk '{print $1}')"
-        else
-          actual_sha="$(shasum -a 256 /tmp/wfctl | awk '{print $1}')"
-        fi
-        if [ "${actual_sha}" != "${expected_sha}" ]; then
-          echo "::error::wfctl checksum mismatch for ${ASSET}: expected ${expected_sha}, got ${actual_sha}" >&2
-          exit 1
-        fi
-        echo "Verified wfctl ${VERSION} ${ASSET} sha256:${actual_sha}"
-        mkdir -p "${CACHE_DIR}"
-        mv /tmp/wfctl "${CACHE_BIN}"
-        chmod +x "${CACHE_BIN}"
+        mv -f -- "${CACHE_STAGE}" "${CACHE_BIN}"
+        CACHE_STAGE=""
+        echo "Verified wfctl ${VERSION} ${ASSET} sha256:${expected_sha}"
+        printf 'sha256=%s\n' "${expected_sha}" >> "$GITHUB_OUTPUT"
     - name: Verify cached wfctl
+      id: verify-cache
       if: steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit == 'true'
       shell: bash
       env:
@@ -243,6 +268,7 @@ runs:
         CURL_MAX_TIME_SECONDS: ${{ inputs.download-timeout-seconds }}
       run: |
         set -euo pipefail
+        source "${GITHUB_ACTION_PATH}/scripts/verify-sha256.sh"
         if [ ! -f "${CACHE_BIN}" ] || [ ! -s "${CACHE_BIN}" ] || [ -L "${CACHE_BIN}" ]; then
           echo "::error::Cached wfctl must be a nonempty regular file, not a symlink" >&2
           exit 1
@@ -264,50 +290,89 @@ runs:
           curl_args+=(-H "Authorization: token ${GH_TOKEN}")
         fi
         curl "${curl_args[@]}" "${CHECKSUMS_URL}" -o "${CHECKSUMS_FILE}"
-        expected_sha="$(awk -v asset="${ASSET}" '$2 == asset {print $1}' "${CHECKSUMS_FILE}")"
-        if [[ ! "${expected_sha}" =~ ^[[:xdigit:]]{64}$ ]]; then
-          echo "::error::checksums.txt must contain one SHA256 for ${ASSET} in ${VERSION}" >&2
-          exit 1
-        fi
-        if command -v sha256sum >/dev/null 2>&1; then
-          actual_sha="$(sha256sum "${CACHE_BIN}" | awk '{print $1}')"
-        else
-          actual_sha="$(shasum -a 256 "${CACHE_BIN}" | awk '{print $1}')"
-        fi
-        if [ "${actual_sha}" != "${expected_sha}" ]; then
-          echo "::error::Cached wfctl checksum mismatch for ${ASSET}: expected ${expected_sha}, got ${actual_sha}" >&2
-          exit 1
-        fi
-        echo "Verified cached wfctl ${VERSION} ${ASSET} sha256:${actual_sha}"
+        expected_sha="$(wfctl_release_sha256 "${CHECKSUMS_FILE}" "${ASSET}")"
+        wfctl_verify_sha256 "${CACHE_BIN}" "${expected_sha}" "Cached wfctl checksum mismatch"
+        echo "Verified cached wfctl ${VERSION} ${ASSET} sha256:${expected_sha}"
+        printf 'sha256=%s\n' "${expected_sha}" >> "$GITHUB_OUTPUT"
     - name: Install wfctl
+      id: installation
       if: steps.existing.outputs.use_existing != 'true'
       shell: bash
+      env:
+        REQUESTED_INSTALL_DIR: ${{ inputs.install-dir }}
+        CACHE_BIN: ${{ steps.cache-path.outputs.bin }}
+        INSTALL_DIR: ${{ steps.install.outputs.install_dir }}
+        USE_SUDO: ${{ steps.install.outputs.use_sudo }}
+        DOWNLOAD_SHA: ${{ steps.download.outputs.sha256 }}
+        CACHED_SHA: ${{ steps.verify-cache.outputs.sha256 }}
       run: |
         set -euo pipefail
-        CACHE_BIN="${{ steps.cache-path.outputs.bin }}"
-        INSTALL_DIR="${{ steps.install.outputs.install_dir }}"
-        if [ "${{ steps.install.outputs.use_sudo }}" = "true" ]; then
-          sudo install -m 0755 "${CACHE_BIN}" "${INSTALL_DIR}/wfctl"
-        else
-          install -m 0755 "${CACHE_BIN}" "${INSTALL_DIR}/wfctl"
+        source "${GITHUB_ACTION_PATH}/scripts/verify-sha256.sh"
+        if { [ -n "${DOWNLOAD_SHA}" ] && [ -n "${CACHED_SHA}" ]; } || { [ -z "${DOWNLOAD_SHA}" ] && [ -z "${CACHED_SHA}" ]; }; then
+          echo "::error::Expected exactly one verified release checksum" >&2
+          exit 1
         fi
+        EXPECTED_SHA="${DOWNLOAD_SHA:-${CACHED_SHA}}"
+        wfctl_verify_sha256 "${CACHE_BIN}" "${EXPECTED_SHA}" "wfctl cache changed before installation"
+        if [ -n "${REQUESTED_INSTALL_DIR}" ]; then
+          if [ "${USE_SUDO}" != "false" ] || [ -L "${INSTALL_DIR}/wfctl" ] || { [ -e "${INSTALL_DIR}/wfctl" ] && [ ! -f "${INSTALL_DIR}/wfctl" ]; }; then
+            echo "::error::Explicit wfctl install target must be a regular file or absent, not a symlink" >&2
+            exit 1
+          fi
+          STAGE="$(mktemp "${INSTALL_DIR}/.setup-wfctl-install.XXXXXX")"
+        elif [ "${USE_SUDO}" = "true" ]; then
+          STAGE="$(mktemp "${RUNNER_TEMP:?}/setup-wfctl-install.XXXXXX")"
+        else
+          STAGE="$(mktemp "${INSTALL_DIR}/.setup-wfctl-install.XXXXXX")"
+        fi
+        trap 'rm -f -- "${STAGE}"' EXIT
+        install -m 0755 -- "${CACHE_BIN}" "${STAGE}"
+        wfctl_verify_sha256 "${STAGE}" "${EXPECTED_SHA}" "wfctl staged install checksum mismatch"
+        if [ "${USE_SUDO}" = "true" ]; then
+          sudo install -m 0755 -- "${STAGE}" "${INSTALL_DIR}/wfctl"
+        else
+          # Stage beside the target so the verified bytes replace it atomically.
+          mv -f -- "${STAGE}" "${INSTALL_DIR}/wfctl"
+        fi
+        wfctl_verify_sha256 "${INSTALL_DIR}/wfctl" "${EXPECTED_SHA}" "wfctl installed checksum mismatch"
+        printf 'sha256=%s\n' "${EXPECTED_SHA}" >> "$GITHUB_OUTPUT"
     - name: Add install directory to PATH
       if: steps.existing.outputs.use_existing != 'true'
       shell: bash
-      run: echo "${{ steps.install.outputs.install_dir }}" >> "$GITHUB_PATH"
+      env:
+        INSTALL_DIR: ${{ steps.install.outputs.install_dir }}
+      run: |
+        set -euo pipefail
+        case "${INSTALL_DIR}" in ''|*:*|*$'\r'*|*$'\n'*)
+          echo "::error::wfctl install directory must be a single PATH entry" >&2
+          exit 1 ;;
+        esac
+        printf '%s\n' "${INSTALL_DIR}" >> "$GITHUB_PATH"
     - name: Verify installation
       shell: bash
       env:
         TARGET_VERSION: ${{ steps.version.outputs.version }}
         INSTALL_DIR: ${{ steps.install.outputs.install_dir }}
         USE_EXISTING: ${{ steps.existing.outputs.use_existing }}
+        REQUESTED_INSTALL_DIR: ${{ inputs.install-dir }}
+        RELEASE_SHA: ${{ steps.installation.outputs.sha256 }}
       run: |
         set -euo pipefail
         source "${GITHUB_ACTION_PATH}/scripts/read-version.sh"
-        if [ "${USE_EXISTING}" = "true" ]; then
+        source "${GITHUB_ACTION_PATH}/scripts/verify-sha256.sh"
+        if [ -n "${REQUESTED_INSTALL_DIR}" ]; then
+          WFCTL_BIN="${INSTALL_DIR}/wfctl"
+          if [ "${USE_EXISTING}" = "true" ] || [ ! -f "${WFCTL_BIN}" ] || [ -L "${WFCTL_BIN}" ] || [ "$(command -v wfctl || true)" != "${WFCTL_BIN}" ]; then
+            echo "::error::Explicit wfctl installation is not the verified runner-local PATH binary" >&2
+            exit 1
+          fi
+        elif [ "${USE_EXISTING}" = "true" ]; then
           WFCTL_BIN="$(command -v wfctl)"
         else
           WFCTL_BIN="${INSTALL_DIR}/wfctl"
+        fi
+        if [ "${USE_EXISTING}" != "true" ]; then
+          wfctl_verify_sha256 "${WFCTL_BIN}" "${RELEASE_SHA}" "wfctl installed bytes changed before execution"
         fi
         actual_version="$(wfctl_read_version "${WFCTL_BIN}" "${TARGET_VERSION}")"
         if [ "${actual_version}" != "${TARGET_VERSION}" ]; then

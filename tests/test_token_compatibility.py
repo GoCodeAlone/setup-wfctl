@@ -16,7 +16,7 @@ import sys
 import tempfile
 import unittest
 
-from test_cache_integrity import action_steps
+from test_cache_integrity import ACTION, action_steps
 
 
 VERSION = "v9.8.7"
@@ -113,6 +113,7 @@ else:
             "HOME": str(self.root),
             "TMPDIR": str(self.runner_temp),
             "RUNNER_TEMP": str(self.runner_temp),
+            "GITHUB_ACTION_PATH": str(ACTION.parent.resolve()),
             "GITHUB_OUTPUT": str(self.output),
             "TEST_PYTHON": sys.executable,
             "FIXTURE_CURL": str(self.fetch),
@@ -172,8 +173,10 @@ else:
                     self.assertEqual(destination.parent, self.runner_temp, self.diagnostic)
                     self.assertTrue(destination.name.startswith("setup-wfctl-checksums."), self.diagnostic)
                 else:
-                    filename = "wfctl-checksums.txt" if route == "checksums" else "wfctl"
-                    self.assertEqual(destination, self.legacy_temp / filename, self.diagnostic)
+                    filename = "checksums.txt" if route == "checksums" else "wfctl"
+                    self.assertEqual(destination.name, filename, self.diagnostic)
+                    self.assertEqual(destination.parent.parent, self.runner_temp, self.diagnostic)
+                    self.assertTrue(destination.parent.name.startswith("setup-wfctl-download."), self.diagnostic)
             self.assertCountEqual(headers, expected_headers, self.diagnostic)
 
     def assert_latest(self, token):
@@ -243,6 +246,16 @@ else:
         self.assertEqual(result.returncode, 0, self.diagnostic)
         self.assert_requests(events, [], TOKEN)
         self.assertEqual(self.output.read_text(), "version=" + VERSION + "\n", self.diagnostic)
+
+    def test_version_inputs_are_safe_release_components(self):
+        for version in ("v9.8.7/../../other", "$(touch token-injection)", "v9.8.7\nversion=wrong"):
+            with self.subTest(version=version):
+                self.output.unlink(missing_ok=True)
+                self.events.unlink(missing_ok=True)
+                result, events = self.run_step("Determine version", "", version=version)
+                self.assertNotEqual(result.returncode, 0, self.diagnostic)
+                self.assertFalse(events, self.diagnostic)
+                self.assertFalse(self.output.exists(), self.diagnostic)
 
     def test_empty_token_latest_without_tag_is_rejected(self):
         (self.authority / "latest").write_text("{}\n")
