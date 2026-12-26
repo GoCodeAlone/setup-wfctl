@@ -77,8 +77,8 @@ jobs:
 
           suite = unittest.defaultTestLoader.discover('tests')
           expected = suite.countTestCases()
-          if expected < 66:
-              raise SystemExit(f'Offline test inventory unexpectedly incomplete: {expected} discovered; expected at least 66')
+          if expected < 75:
+              raise SystemExit(f'Offline test inventory unexpectedly incomplete: {expected} discovered; expected at least 75')
           result = unittest.TextTestRunner(verbosity=2).run(suite)
           if not result.wasSuccessful() or result.skipped or result.testsRun != expected:
               raise SystemExit('Offline test gate failed: failures, skips, or incomplete execution')

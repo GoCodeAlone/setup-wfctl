@@ -26,3 +26,16 @@ wfctl_verify_sha256() {
     return 1
   fi
 }
+
+# An independently pinned digest must agree with the selected release/checksum
+# receipt. No supplied pin retains the existing release-checksum contract.
+wfctl_require_trusted_sha256() {
+  local release_sha="$1" pin="$2"
+  if [ -z "$pin" ]; then
+    return 0
+  fi
+  if [[ ! "$pin" =~ ^[0-9a-f]{64}$ ]] || [ "$release_sha" != "$pin" ]; then
+    printf '%s\n' '::error::Selected release checksum does not match trusted expected-sha256' >&2
+    return 1
+  fi
+}
