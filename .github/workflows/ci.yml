@@ -83,3 +83,74 @@ jobs:
           if not result.wasSuccessful() or result.skipped or result.testsRun != expected:
               raise SystemExit('Offline test gate failed: failures, skips, or incomplete execution')
           PY
+
+  hosted-uncached:
+    name: Hosted uncached composite smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Select independently pinned release and fresh install path
+        id: smoke-pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Immutable Workflow v0.96.1, release 498503931, signed source
+          # e3ee774a48eeb23507403c817ca42f8d9283007c. All four pins
+          # independently matched API asset digests and checksums.txt.
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64) digest=dc7731cde3aeceea91fcf3fb825ee13a31e3a518ae5d3f00d8ab956ee67db1a1 ;;
+            Linux/aarch64|Linux/arm64) digest=41d55941788588c8abd379a6859d4340510f2e4c4caed618cd0cca908ec9985d ;;
+            Darwin/x86_64) digest=efb7eb83f1305baca05e7eabf7d44628df248cfdefa82f93c52236c4fe4954d1 ;;
+            Darwin/arm64|Darwin/aarch64) digest=1a8e834da92f2031bda30f09d7f06e7409371ab3244aa9e68f977a74081a36f3 ;;
+            *) echo "::error::Unqualified hosted smoke platform" >&2; exit 1 ;;
+          esac
+          case "${RUNNER_TEMP:?}" in /*) ;; *) exit 1 ;; esac
+          [ "$RUNNER_TEMP" != / ]
+          [ ! -L "$RUNNER_TEMP" ]
+          [ "$(cd -P -- "$RUNNER_TEMP" && pwd -P)" = "$RUNNER_TEMP" ]
+          for leftover in "$RUNNER_TEMP"/setup-wfctl-uncached.*; do
+            if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+              echo "::error::Unexpected uncached staging remains" >&2; exit 1
+            fi
+          done
+          install_dir="$(mktemp -d "$RUNNER_TEMP/wfctl-smoke.XXXXXXXX")"
+          printf 'digest=%s\ninstall_dir=%s\n' "$digest" "$install_dir" >> "$GITHUB_OUTPUT"
+      - name: Exercise exact checked-out composite without shared cache
+        uses: ./
+        with:
+          version: v0.96.1
+          expected-sha256: ${{ steps.smoke-pin.outputs.digest }}
+          install-dir: ${{ steps.smoke-pin.outputs.install_dir }}
+          use-cache: 'false'
+          skip-update: 'true'
+          download-timeout-seconds: '120'
+          download-connect-timeout-seconds: '15'
+      - name: Independently verify installed executable and uncached cleanup
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.smoke-pin.outputs.digest }}
+          INSTALL_DIR: ${{ steps.smoke-pin.outputs.install_dir }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          bin="$INSTALL_DIR/wfctl"
+          test -f "$bin"
+          test ! -L "$bin"
+          test -x "$bin"
+          test "$(command -v wfctl)" = "$bin"
+          actual="$(shasum -a 256 "$bin")"
+          test "${actual%% *}" = "$EXPECTED_SHA"
+          test "$(WFCTL_NO_UPDATE_CHECK=1 "$bin" version 2>&1)" = v0.96.1
+          for leftover in "$RUNNER_TEMP"/setup-wfctl-uncached.*; do
+            if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+              echo "::error::Unexpected uncached staging remains" >&2; exit 1
+            fi
+          done
+          echo 'Verified independently pinned hosted uncached composite and fresh staging cleanup'
