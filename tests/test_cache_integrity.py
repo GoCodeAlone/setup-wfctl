@@ -105,7 +105,7 @@ shutil.copyfile(source, destination)
         digest = hashlib.sha256(payload).hexdigest()
         (self.authority / "checksums.txt").write_text(f"{digest}  {self.asset}\n")
 
-    def run_action(self, cache_hit=True, *, shadow=None, tamper=None):
+    def run_action(self, cache_hit=True, *, shadow=None, tamper=None, expected_sha=""):
         if not cache_hit:
             (self.cache / "wfctl").unlink(missing_ok=True)
         (self.root / "github-path").unlink(missing_ok=True)
@@ -123,6 +123,7 @@ shutil.copyfile(source, destination)
             "steps.installation.outputs.sha256": "",
             "steps.cache.outputs.cache-hit": str(cache_hit).lower(),
             "inputs.token": "synthetic-offline-token",
+            "inputs.expected-sha256": expected_sha,
             "inputs.install-dir": str(self.installed),
             "inputs.update-timeout-seconds": "1",
             "inputs.skip-update": "true",
@@ -173,7 +174,7 @@ shutil.copyfile(source, destination)
                 continue
             Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)
             rendered = render(script).replace("/tmp/wfctl", str(self.legacy_temp / "wfctl"))
-            rendered = 'curl() { "$TEST_PYTHON" -I -B -S "$FIXTURE_FETCH" "$@"; }\n' + rendered
+            rendered = 'curl() { "$TEST_PYTHON" -I -B -S "$FIXTURE_FETCH" "$@"; }\nsudo() { echo sudo >> "$EXEC_LOG"; return 97; }\n' + rendered
             result = subprocess.run(
                 ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", rendered],
                 env={**env, **{k: render(v) for k, v in step_env.items()}},
@@ -191,6 +192,20 @@ shutil.copyfile(source, destination)
                     values[f"steps.{step_id}.outputs.{key}"] = value
             if tamper == "cache" and name in ("Download wfctl", "Verify cached wfctl"):
                 self.cached(self.payload + b"# changed after verification\n")
+            if tamper == "install-authority" and name in ("Download wfctl", "Verify cached wfctl"):
+                values["inputs.install-dir"] = ""
+                values["steps.install.outputs.use_sudo"] = "true"
+            if tamper == "cache-receipt" and name in ("Download wfctl", "Verify cached wfctl"):
+
+                changed = self.payload + b"# forged cache and step receipt\n"
+                self.cached(changed)
+                values[f"steps.{step_id}.outputs.sha256"] = hashlib.sha256(changed).hexdigest()
+            if tamper == "installed-receipt" and name == "Install wfctl":
+                changed = self.payload + b"# forged installed bytes and step receipt\n"
+                path = self.installed / "wfctl"
+                path.write_bytes(changed)
+                path.chmod(0o755)
+                values[f"steps.{step_id}.outputs.sha256"] = hashlib.sha256(changed).hexdigest()
             if tamper == "installed" and name == "Install wfctl":
                 path = self.installed / "wfctl"
                 path.write_bytes(self.payload + b"# changed after installation\n")
@@ -213,6 +228,112 @@ shutil.copyfile(source, destination)
         self.assertFalse((self.installed / "wfctl").exists(), "Rejected artifact installed")
         if expected_events is not None:
             self.assertEqual(events, expected_events)
+
+    def test_cache_action_uses_immutable_commit(self):
+        block = ACTION.read_text().split("    - name: Cache wfctl\n", 1)[1].split("    - name: ", 1)[0]
+        self.assertRegex(block, r"(?m)^      uses: actions/cache@[0-9a-f]{40}(?:\s+#.*)?$")
+
+    def test_trusted_pin_rejects_forged_matching_release_and_cache_before_execution(self):
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        forged = self.binary(VERSION, self.asset) + b"# impostor advertises the correct version\n"
+        self.set_release(forged)
+        for cache_hit in (True, False):
+            with self.subTest(cache_hit=cache_hit):
+                self.events.unlink(missing_ok=True)
+                (self.installed / "wfctl").unlink(missing_ok=True)
+                self.cached(forged)
+                result, events, completed = self.run_action(cache_hit, expected_sha=trusted)
+                self.assertNotEqual(result.returncode, 0, f"forged matching release pair accepted; events={events}")
+                self.assertIn("trusted expected-sha256", result.stderr)
+                self.assertEqual(events, ["checksums"], "impostor reached download or execution")
+                self.assertNotIn("Install wfctl", completed)
+                self.assertFalse((self.installed / "wfctl").exists())
+
+    def test_trusted_pin_valid_cold_and_cache_hit_preserve_actual_execution(self):
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        for cache_hit in (True, False):
+            with self.subTest(cache_hit=cache_hit):
+                self.events.unlink(missing_ok=True)
+                self.cached(self.payload)
+                result, events, _ = self.run_action(cache_hit, expected_sha=trusted)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(events, ["checksums", "execute"] if cache_hit else ["checksums", "download", "execute"])
+                self.assertEqual((self.installed / "wfctl").read_bytes(), self.payload)
+
+    def test_trusted_pin_rejects_other_platform_even_with_self_consistent_release(self):
+        wrong_platform = hashlib.sha256(self.binary(VERSION, "wfctl-linux-amd64")).hexdigest()
+        result, events, _ = self.run_action(expected_sha=wrong_platform)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events, ["checksums"])
+        self.assertFalse((self.installed / "wfctl").exists())
+
+    def test_trusted_pin_rechecks_checksum_receipt_before_install_and_execution(self):
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        for tamper in ("cache-receipt", "installed-receipt"):
+            with self.subTest(tamper=tamper):
+                self.events.unlink(missing_ok=True)
+                (self.installed / "wfctl").unlink(missing_ok=True)
+                self.cached(self.payload)
+                result, events, _ = self.run_action(expected_sha=trusted, tamper=tamper)
+                self.assertNotEqual(result.returncode, 0, "forged verified receipt accepted")
+                self.assertIn("trusted expected-sha256", result.stderr)
+                self.assertNotIn("execute", events)
+
+    def test_trusted_pin_rejects_changed_install_authority_before_sudo(self):
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        result, events, _ = self.run_action(expected_sha=trusted, tamper="install-authority")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected-sha256", result.stderr)
+        self.assertEqual(events, ["checksums"], "pin reached sudo or execution")
+        self.assertFalse((self.installed / "wfctl").exists())
+
+    def test_trusted_pin_cannot_reuse_existing_binary(self):
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        shadow = self.root / "shadow pin"
+        shadow.mkdir()
+        binary = shadow / "wfctl"
+        binary.write_bytes(self.payload + b"# unverified existing binary\n")
+        binary.chmod(0o755)
+        result, events, _ = self.run_action(shadow=shadow, expected_sha=trusted)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["checksums", "execute"])
+        self.assertEqual((self.installed / "wfctl").read_bytes(), self.payload)
+
+    def test_trusted_pin_requires_explicit_safe_inputs_before_network(self):
+        script = next(step[3] for step in action_steps() if step[0] == "Determine version")
+        trusted = hashlib.sha256(self.payload).hexdigest()
+        for pin, version, directory in (
+            ("invalid", VERSION, str(self.installed)),
+            (trusted, "latest", str(self.installed)),
+            (trusted, VERSION, ""),
+            (trusted.upper(), VERSION, str(self.installed)),
+        ):
+            with self.subTest(pin=pin, version=version, directory=directory):
+                self.events.unlink(missing_ok=True)
+                output = self.root / "input-output"
+                output.unlink(missing_ok=True)
+                env = {"PATH": "/usr/bin:/bin", "GH_TOKEN": "", "PINNED_SHA": pin,
+                       "REQUESTED_VERSION": version, "REQUESTED_INSTALL_DIR": directory,
+                       "GITHUB_OUTPUT": str(output), "EXEC_LOG": str(self.events)}
+                sentinel = 'curl() { echo network >> "$EXEC_LOG"; return 97; }\n'
+                result = subprocess.run(["/bin/bash", "-c", sentinel + script], env=env,
+                                        cwd=self.root, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("expected-sha256", result.stderr)
+                self.assertFalse(self.events.exists(), "invalid pin reached network")
+                self.assertFalse(output.exists(), "invalid pin emitted a version")
+
+    def test_trusted_pin_rejects_unsupported_detected_platform(self):
+        script = next(step[3] for step in action_steps() if step[0] == "Determine OS and arch")
+        output = self.root / "platform-output"
+        env = {"PATH": "/usr/bin:/bin", "PINNED_SHA": hashlib.sha256(self.payload).hexdigest(),
+               "GITHUB_OUTPUT": str(output)}
+        prefix = 'uname() { if [ "$1" = -s ]; then echo Linux; else echo riscv64; fi; }\n'
+        result = subprocess.run(["/bin/bash", "-c", prefix + script], env=env,
+                                cwd=self.root, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected-sha256", result.stderr)
+        self.assertFalse(output.exists(), "unsupported platform was authorized")
 
     def test_valid_cache_verified_before_execution(self):
         source = ACTION.read_text()
@@ -311,7 +432,8 @@ shutil.copyfile(source, destination)
             values = {"steps.version.outputs.version": VERSION, "steps.platform.outputs.os": self.os_name,
                       "steps.platform.outputs.arch": self.arch, "steps.cache-path.outputs.dir": str(cache),
                       "steps.cache-path.outputs.bin": str(cache / "wfctl"), "inputs.token": "synthetic-offline-token",
-                      "inputs.download-connect-timeout-seconds": "1", "inputs.download-timeout-seconds": "1"}
+                      "inputs.download-connect-timeout-seconds": "1", "inputs.download-timeout-seconds": "1",
+                      "inputs.expected-sha256": ""}
             def render(text):
                 return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda match: values[match.group(1)], text)
             rendered = render(script).replace("/tmp/wfctl", str(self.legacy_temp / "wfctl"))

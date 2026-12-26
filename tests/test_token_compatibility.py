@@ -89,6 +89,8 @@ else:
         values = {
             "inputs.version": version,
             "inputs.token": token,
+            "inputs.expected-sha256": "",
+            "inputs.install-dir": "",
             "inputs.download-connect-timeout-seconds": "1",
             "inputs.download-timeout-seconds": "2",
             "steps.version.outputs.version": VERSION,

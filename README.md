@@ -47,6 +47,7 @@ jobs:
 | Input         | Description                                                                                                    | Required | Default                |
 |---------------|----------------------------------------------------------------------------------------------------------------|----------|------------------------|
 | `version`     | wfctl version to install (e.g. `v0.3.51`, `latest`)                                                           | No       | `latest`               |
+| `expected-sha256` | Independently trusted lowercase 64-hex SHA256 for the selected platform binary. Requires explicit `version` and `install-dir`; every checksum receipt must match it. | No | `` (legacy release checksum verification) |
 | `token`       | GitHub token for downloading releases                                                                          | No       | `${{ github.token }}`  |
 | `install-dir` | Directory to install a checksum-verified `wfctl` into. When set, existing binaries are not reused or self-updated, `sudo` is **not** used and the directory is added to `PATH`. Defaults to `/usr/local/bin` (existing behaviour). | No       | `` (uses `/usr/local/bin`) |
 | `update-timeout-seconds` | Maximum time to allow an existing `wfctl` binary to self-update before falling back to release download. | No | `300` |
@@ -71,7 +72,40 @@ The action will download `wfctl` directly into the specified directory, `chmod +
 
 ## Caching
 
-Downloaded binaries are cached using `actions/cache@v5` keyed on version, OS, and architecture, under `RUNNER_TOOL_CACHE` (or `RUNNER_TEMP` if unset). Subsequent runs with the same version can skip the binary download but re-fetch the selected release checksum. Each cold download uses its own temporary directory; complete verified bytes are staged atomically into the cache.
+Downloaded binaries are cached using the immutable `actions/cache` v5.1.0 commit keyed on version, OS, and architecture, under `RUNNER_TOOL_CACHE` (or `RUNNER_TEMP` if unset). Subsequent runs with the same version can skip the binary download but re-fetch the selected release checksum. Each cold download uses its own temporary directory; complete verified bytes are staged atomically into the cache.
+
+### Independently pinned release bytes (optional)
+
+For release qualification or other workflows that require a digest from an
+independent reviewed source, set `expected-sha256` to the exact selected
+`wfctl-${os}-${arch}` release binary digest. For example, on an **Ubuntu x64**
+runner using the Workflow v0.95.1 release:
+
+```yaml
+steps:
+  - uses: GoCodeAlone/setup-wfctl@<reviewed-release-commit-sha>
+    with:
+      version: 'v0.95.1'
+      install-dir: ${{ runner.temp }}/wfctl-bin
+      expected-sha256: '0cfe81a03163171e69791b9d52ef2836e274d9e0e713f9c476bd295b02834b1c'
+      skip-update: true
+  - run: wfctl version
+```
+
+Use a different independently reviewed digest for each selected Linux/macOS
+amd64/arm64 platform. The example SHA is only for Linux amd64 v0.95.1, not a
+universal cross-platform checksum. Replace the action commit placeholder with
+the reviewed release commit that includes this input. The pin must be 64 lowercase hexadecimal characters (no
+`sha256:` prefix), with an explicit release version (not `latest`) and a
+job-owned `install-dir`. Invalid input or a missing/mismatched selected release
+checksum fails closed before any existing, downloaded, or cached executable
+is invoked. Both cache hits and cold downloads re-fetch the selected release
+checksum, require it to match the independent digest, verify the bytes before
+installation, and bind subsequent verification receipts to the same digest.
+This mode never runs/reuses or self-updates a pre-existing PATH binary or uses
+sudo. It does not protect against a hostile same-filesystem process changing
+bytes after verification. Omitting the input retains the legacy selected
+release checksum behavior without independent digest pinning.
 
 ## Existing wfctl binaries
 
