@@ -44,7 +44,7 @@ class CacheIntegrityTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="cache-integrity-")
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.cache = self.root / "cache"
         self.installed = self.root / "installed explicit"
         self.authority = self.root / "independent-release-fixture"
@@ -105,23 +105,29 @@ shutil.copyfile(source, destination)
         digest = hashlib.sha256(payload).hexdigest()
         (self.authority / "checksums.txt").write_text(f"{digest}  {self.asset}\n")
 
-    def run_action(self, cache_hit=True, *, shadow=None, tamper=None, expected_sha=""):
-        if not cache_hit:
+    def run_action(self, cache_hit=True, *, shadow=None, tamper=None, expected_sha="", use_cache=True):
+        if use_cache and not cache_hit:
             (self.cache / "wfctl").unlink(missing_ok=True)
+        # The disabled branch uses the actual fresh-path resolver rather than
+        # the synthetic persistent cache; the old cache remains untouched.
+        transfer = self.cache if use_cache else self.resolve_transfer("false")
         (self.root / "github-path").unlink(missing_ok=True)
         values = {
             "steps.version.outputs.version": VERSION,
             "steps.platform.outputs.os": self.os_name,
             "steps.platform.outputs.arch": self.arch,
-            "steps.cache-path.outputs.dir": str(self.cache),
-            "steps.cache-path.outputs.bin": str(self.cache / "wfctl"),
+            "steps.cache-path.outputs.dir": str(transfer),
+            "steps.cache-path.outputs.bin": str(transfer / "wfctl"),
+            "steps.cache-policy.outputs.enabled": str(use_cache).lower(),
+            "steps.cache-path.outputs.root-id": self.transfer_outputs.get("root-id", "") if not use_cache else "",
+            "steps.cache-path.outputs.dir-id": self.transfer_outputs.get("dir-id", "") if not use_cache else "",
             "steps.install.outputs.install_dir": str(self.installed),
             "steps.install.outputs.use_sudo": "false",
             "steps.existing.outputs.use_existing": "false",
             "steps.download.outputs.sha256": "",
             "steps.verify-cache.outputs.sha256": "",
             "steps.installation.outputs.sha256": "",
-            "steps.cache.outputs.cache-hit": str(cache_hit).lower(),
+            "steps.cache.outputs.cache-hit": str(cache_hit).lower() if use_cache else "",
             "inputs.token": "synthetic-offline-token",
             "inputs.expected-sha256": expected_sha,
             "inputs.install-dir": str(self.installed),
@@ -215,7 +221,10 @@ shutil.copyfile(source, destination)
                 # entries before the final verification step.
                 env["PATH"] = Path(env["GITHUB_PATH"]).read_text().strip() + ":" + env["PATH"]
         self.assertIsNotNone(result, "No selected shell steps executed")
-        self.assertEqual(list(self.runner_temp.iterdir()), [], "Checksum scratch file leaked")
+        if use_cache or result.returncode == 0:
+            self.assertEqual(list(self.runner_temp.iterdir()), [], "Checksum scratch file leaked")
+        else:
+            self.assertEqual(list(self.runner_temp.iterdir()), [transfer], "Unexpected failed uncached scratch")
         self.assertEqual(list(self.cache.glob(".setup-wfctl-cache.*")), [], "Cache stage leaked")
         self.assertEqual(list(self.installed.glob(".setup-wfctl-install.*")), [], "Install stage leaked")
         events = self.events.read_text().splitlines() if self.events.exists() else []
@@ -228,6 +237,152 @@ shutil.copyfile(source, destination)
         self.assertFalse((self.installed / "wfctl").exists(), "Rejected artifact installed")
         if expected_events is not None:
             self.assertEqual(events, expected_events)
+
+    def run_named(self, name, env):
+        script = next(step[3] for step in action_steps() if step[0] == name)
+        output = self.root / "named-output"
+        output.unlink(missing_ok=True)
+        result = subprocess.run(
+            ["/bin/bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.root),
+                 "RUNNER_TEMP": str(self.runner_temp), "RUNNER_TOOL_CACHE": str(self.cache),
+                 "GITHUB_ACTION_PATH": str(ACTION.parent.resolve()),
+                 "GITHUB_OUTPUT": str(output), **env},
+            cwd=self.root, capture_output=True, text=True, timeout=5)
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
+        return result, outputs
+
+    def resolve_transfer(self, mode):
+        result, outputs = self.run_named("Resolve cache path", {
+            "CACHE_ENABLED": mode, "VERSION": VERSION, "OS": self.os_name, "ARCH": self.arch,
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.transfer_outputs = outputs
+        path = Path(outputs["dir"])
+        self.assertEqual(outputs["bin"], str(path / "wfctl"))
+        if mode == "false":
+            self.assertEqual(path.parent, self.runner_temp)
+            self.assertTrue(path.name.startswith("setup-wfctl-uncached."))
+            self.assertEqual(list(path.iterdir()), [])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        return path
+
+    def test_cache_opt_out_preflight_exact_values_and_independent_authority(self):
+        digest = hashlib.sha256(self.payload).hexdigest()
+        base = {"USE_CACHE": "false", "REQUESTED_VERSION": VERSION,
+                "REQUESTED_INSTALL_DIR": str(self.installed), "PINNED_SHA": digest}
+        for mode in ("true", "false"):
+            result, out = self.run_named("Resolve cache policy", {**base, "USE_CACHE": mode})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(out, {"enabled": mode})
+        # Legacy default permits latest and lack of independent digest.
+        result, out = self.run_named("Resolve cache policy", {
+            "USE_CACHE": "true", "REQUESTED_VERSION": "latest", "REQUESTED_INSTALL_DIR": "", "PINNED_SHA": ""})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(out, {"enabled": "true"})
+        for key, bad in (("USE_CACHE", ""), ("USE_CACHE", "False"), ("USE_CACHE", "0"),
+                         ("USE_CACHE", " false"), ("USE_CACHE", "false\ntrue"),
+                         ("REQUESTED_VERSION", "latest"), ("REQUESTED_VERSION", ""),
+                         ("REQUESTED_INSTALL_DIR", ""), ("PINNED_SHA", ""), ("PINNED_SHA", "a" * 63)):
+            with self.subTest(key=key, bad=bad):
+                result, out = self.run_named("Resolve cache policy", {**base, key: bad})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(out, {})
+        self.assertEqual(list(self.runner_temp.iterdir()), [])
+
+    def test_cache_opt_out_never_instantiates_archive_action_or_hit_verification(self):
+        source = ACTION.read_text()
+        self.assertRegex(source, r"(?m)^  use-cache:\n(?:    .*\n)*?    default: 'true'$")
+        block = source.split("    - name: Cache wfctl\n", 1)[1].split("    - name: ", 1)[0]
+        self.assertEqual(re.findall(r"^      if: (.+)$", block, re.M), [
+            "steps.cache-policy.outputs.enabled == 'true' && steps.existing.outputs.use_existing != 'true'"])
+        self.assertEqual(source.count("uses: actions/cache@"), 1)
+        self.assertNotIn("continue-on-error:", block)
+        self.assertLess(source.index("    - name: Resolve cache policy"), source.index("    - name: Cache wfctl"))
+        self.assertLess(source.index("    - name: Resolve cache policy"), source.index("    - name: Determine version"))
+
+    def test_cache_opt_out_uses_fresh_independent_paths(self):
+        first = self.resolve_transfer("false")
+        second = self.resolve_transfer("false")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.resolve_transfer("true"), self.cache / "setup-wfctl" / VERSION / f"{self.os_name}-{self.arch}")
+
+    def test_cache_opt_out_ignores_poisoned_cache_and_path_and_installs_once(self):
+        legacy = self.resolve_transfer("true")
+        legacy.mkdir(parents=True)
+        cached = legacy / "wfctl"
+        poison = b'#!/bin/sh\nprintf "poison-executed\\n" >> "$EXEC_LOG"\nexit 98\n'
+        cached.write_bytes(poison)
+        cached.chmod(0o755)
+        stat_before = cached.stat()
+        shadow = self.root / "shadow"
+        shadow.mkdir()
+        (shadow / "wfctl").write_bytes(self.binary(VERSION, self.asset) + b"# untrusted PATH\n")
+        (shadow / "wfctl").chmod(0o755)
+        digest = hashlib.sha256(self.payload).hexdigest()
+        result, events, completed = self.run_action(shadow=shadow, expected_sha=digest, use_cache=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["checksums", "download", "execute"])
+        self.assertIn("Download wfctl", completed)
+        self.assertNotIn("Verify cached wfctl", completed)
+        self.assertEqual(cached.read_bytes(), poison)
+        stat_after = cached.stat()
+        self.assertEqual((stat_before.st_ino, stat_before.st_mtime_ns, stat_before.st_mode),
+                         (stat_after.st_ino, stat_after.st_mtime_ns, stat_after.st_mode))
+        self.assertEqual((self.installed / "wfctl").read_bytes(), self.payload)
+
+    def test_cache_opt_out_ignores_legacy_broken_symlink(self):
+        legacy = self.resolve_transfer("true")
+        legacy.mkdir(parents=True)
+        cached = legacy / "wfctl"
+        missing = self.root / "missing"
+        cached.symlink_to(missing)
+        result, events, completed = self.run_action(
+            expected_sha=hashlib.sha256(self.payload).hexdigest(), use_cache=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["checksums", "download", "execute"])
+        self.assertNotIn("Verify cached wfctl", completed)
+        self.assertTrue(cached.is_symlink())
+        self.assertEqual(cached.readlink(), missing)
+        self.assertFalse(missing.exists())
+
+    def test_cache_opt_out_refuses_noncanonical_runner_temp_before_creating_staging(self):
+        alias = self.root / "temp-alias"
+        alias.symlink_to(self.runner_temp, target_is_directory=True)
+        base = {"CACHE_ENABLED": "false", "VERSION": VERSION, "OS": self.os_name, "ARCH": self.arch}
+        for temp in ("runner-temp", str(alias), str(self.runner_temp) + "/../runner-temp",
+                     str(self.runner_temp) + "/", str(self.root / "absent")):
+            with self.subTest(temp=temp):
+                result, out = self.run_named("Resolve cache path", {**base, "RUNNER_TEMP": temp})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(out, {})
+                self.assertEqual(list(self.runner_temp.iterdir()), [])
+
+    def test_cache_opt_out_cleanup_refuses_rebound_fresh_directory_identity(self):
+        path = self.resolve_transfer("false")
+        saved = self.transfer_outputs.copy()
+        parked = self.root / "parked-fresh"
+        path.rename(parked)
+        path.mkdir(mode=0o700)
+        binary = path / "wfctl"
+        binary.write_bytes(self.payload)
+        result, _ = self.run_named("Remove uncached staging", {
+            "CACHE_DIR": str(path), "CACHE_BIN": str(binary),
+            "ROOT_ID": saved.get("root-id", "missing"), "DIR_ID": saved.get("dir-id", "missing"),
+            "PINNED_SHA": hashlib.sha256(self.payload).hexdigest()})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(binary.read_bytes(), self.payload)
+        self.assertTrue(parked.is_dir())
+
+
+    def test_cache_opt_out_rejects_forged_release_before_download_or_execution(self):
+        self.set_release(self.payload + b"# forged release\n")
+        result, events, completed = self.run_action(
+            expected_sha=hashlib.sha256(self.payload).hexdigest(), use_cache=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events, ["checksums"])
+        self.assertNotIn("Install wfctl", completed)
+        self.assertNotIn("Verify cached wfctl", completed)
 
     def test_cache_action_uses_immutable_commit(self):
         block = ACTION.read_text().split("    - name: Cache wfctl\n", 1)[1].split("    - name: ", 1)[0]
@@ -342,7 +497,7 @@ shutil.copyfile(source, destination)
         header = source.split(marker, 1)[1].split("      run:", 1)[0]
         self.assertEqual(re.findall(r"^      shell: (.+)$", header, re.M), ["bash"])
         self.assertEqual(re.findall(r"^      if: (.+)$", header, re.M), [
-            "steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit == 'true'"
+            "steps.cache-policy.outputs.enabled == 'true' && steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit == 'true'"
         ])
         self.assertNotIn("continue-on-error:", header, "Guard failure must stop installation")
         result, events, completed = self.run_action()

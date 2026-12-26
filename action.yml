@@ -9,6 +9,10 @@ inputs:
     description: 'Optional independently trusted lowercase SHA256 of the selected platform release binary. Requires an explicit version and install-dir; never executes existing or mismatched bytes.'
     required: false
     default: ''
+  use-cache:
+    description: 'Set to false to skip Actions cache restore/save and use a fresh runner-temp download. Requires explicit version, install-dir, and independent expected-sha256.'
+    required: false
+    default: 'true'
   token:
     description: 'GitHub token for downloading releases'
     required: false
@@ -36,6 +40,30 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    - name: Resolve cache policy
+      id: cache-policy
+      shell: bash
+      env:
+        USE_CACHE: ${{ inputs.use-cache }}
+        REQUESTED_VERSION: ${{ inputs.version }}
+        REQUESTED_INSTALL_DIR: ${{ inputs.install-dir }}
+        PINNED_SHA: ${{ inputs.expected-sha256 }}
+      run: |
+        set -euo pipefail
+        case "$USE_CACHE" in
+          true) ;;
+          false)
+            if [[ ! "$PINNED_SHA" =~ ^[0-9a-f]{64}$ ]] || [ -z "$REQUESTED_VERSION" ] || [ "$REQUESTED_VERSION" = latest ] || [ -z "$REQUESTED_INSTALL_DIR" ]; then
+              echo "::error::use-cache=false requires an explicit version, install-dir, and independent expected-sha256" >&2
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::use-cache must be exactly true or false" >&2
+            exit 1
+            ;;
+        esac
+        printf 'enabled=%s\n' "$USE_CACHE" >> "$GITHUB_OUTPUT"
     - name: Determine version
       id: version
       shell: bash
@@ -130,10 +158,26 @@ runs:
         VERSION: ${{ steps.version.outputs.version }}
         OS: ${{ steps.platform.outputs.os }}
         ARCH: ${{ steps.platform.outputs.arch }}
+        CACHE_ENABLED: ${{ steps.cache-policy.outputs.enabled }}
       run: |
         set -euo pipefail
-        CACHE_ROOT="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP}}/setup-wfctl"
-        CACHE_DIR="${CACHE_ROOT}/${VERSION}/${OS}-${ARCH}"
+        case "$CACHE_ENABLED" in
+          true)
+            CACHE_ROOT="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP}}/setup-wfctl"
+            CACHE_DIR="${CACHE_ROOT}/${VERSION}/${OS}-${ARCH}"
+            ;;
+          false)
+            # No existing runner tool cache path is read or reused.
+            source "${GITHUB_ACTION_PATH}/scripts/uncached-staging.sh"
+            ROOT_ID="$(wfctl_uncached_identity "${RUNNER_TEMP:?}")"
+            CACHE_DIR="$(mktemp -d "${RUNNER_TEMP}/setup-wfctl-uncached.XXXXXXXX")"
+            DIR_ID="$(wfctl_uncached_identity "$CACHE_DIR")"
+            [ "$(wfctl_uncached_identity "$RUNNER_TEMP")" = "$ROOT_ID" ]
+            [ "$(dirname -- "$CACHE_DIR")" = "$RUNNER_TEMP" ]
+            printf 'root-id=%s\ndir-id=%s\n' "$ROOT_ID" "$DIR_ID" >> "$GITHUB_OUTPUT"
+            ;;
+          *) exit 1 ;;
+        esac
         case "${CACHE_DIR}" in *$'\r'*|*$'\n'*)
           echo "::error::wfctl cache path must be a single line" >&2
           exit 1 ;;
@@ -224,7 +268,7 @@ runs:
         fi
         echo "use_existing=false" >> "$GITHUB_OUTPUT"
     - name: Cache wfctl
-      if: steps.existing.outputs.use_existing != 'true'
+      if: steps.cache-policy.outputs.enabled == 'true' && steps.existing.outputs.use_existing != 'true'
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
       id: cache
       with:
@@ -285,7 +329,7 @@ runs:
         printf 'sha256=%s\n' "${expected_sha}" >> "$GITHUB_OUTPUT"
     - name: Verify cached wfctl
       id: verify-cache
-      if: steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit == 'true'
+      if: steps.cache-policy.outputs.enabled == 'true' && steps.existing.outputs.use_existing != 'true' && steps.cache.outputs.cache-hit == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
@@ -373,6 +417,34 @@ runs:
         fi
         wfctl_verify_sha256 "${INSTALL_DIR}/wfctl" "${EXPECTED_SHA}" "wfctl installed checksum mismatch"
         printf 'sha256=%s\n' "${EXPECTED_SHA}" >> "$GITHUB_OUTPUT"
+    - name: Remove uncached staging
+      if: steps.cache-policy.outputs.enabled == 'false'
+      shell: bash
+      env:
+        CACHE_DIR: ${{ steps.cache-path.outputs.dir }}
+        CACHE_BIN: ${{ steps.cache-path.outputs.bin }}
+        PINNED_SHA: ${{ inputs.expected-sha256 }}
+        ROOT_ID: ${{ steps.cache-path.outputs.root-id }}
+        DIR_ID: ${{ steps.cache-path.outputs.dir-id }}
+      run: |
+        set -euo pipefail
+        source "${GITHUB_ACTION_PATH}/scripts/verify-sha256.sh"
+        source "${GITHUB_ACTION_PATH}/scripts/uncached-staging.sh"
+        # Only the invocation-owned directory and verified staged file.
+        [ "$(wfctl_uncached_identity "${RUNNER_TEMP:?}")" = "$ROOT_ID" ]
+        [ "$(wfctl_uncached_identity "$CACHE_DIR")" = "$DIR_ID" ]
+        [ "$(dirname -- "$CACHE_DIR")" = "$RUNNER_TEMP" ]
+        [[ "$(basename -- "$CACHE_DIR")" =~ ^setup-wfctl-uncached\.[A-Za-z0-9]{8}$ ]]
+        [ -d "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]
+        [ "$CACHE_BIN" = "$CACHE_DIR/wfctl" ]
+        [ -f "$CACHE_BIN" ] && [ ! -L "$CACHE_BIN" ]
+        wfctl_verify_sha256 "$CACHE_BIN" "$PINNED_SHA" "uncached staging bytes changed before cleanup"
+        [ "$(wfctl_uncached_identity "$RUNNER_TEMP")" = "$ROOT_ID" ]
+        [ "$(wfctl_uncached_identity "$CACHE_DIR")" = "$DIR_ID" ]
+        rm -- "$CACHE_BIN"
+        [ "$(wfctl_uncached_identity "$RUNNER_TEMP")" = "$ROOT_ID" ]
+        [ "$(wfctl_uncached_identity "$CACHE_DIR")" = "$DIR_ID" ]
+        rmdir -- "$CACHE_DIR"
     - name: Add install directory to PATH
       if: steps.existing.outputs.use_existing != 'true'
       shell: bash

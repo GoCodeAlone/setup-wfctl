@@ -48,6 +48,7 @@ jobs:
 |---------------|----------------------------------------------------------------------------------------------------------------|----------|------------------------|
 | `version`     | wfctl version to install (e.g. `v0.3.51`, `latest`)                                                           | No       | `latest`               |
 | `expected-sha256` | Independently trusted lowercase 64-hex SHA256 for the selected platform binary. Requires explicit `version` and `install-dir`; every checksum receipt must match it. | No | `` (legacy release checksum verification) |
+| `use-cache` | Exact `true` or `false`; `false` requires independent pinned bytes and disables shared Actions caching. | No | `true` |
 | `token`       | GitHub token for downloading releases                                                                          | No       | `${{ github.token }}`  |
 | `install-dir` | Directory to install a checksum-verified `wfctl` into. When set, existing binaries are not reused or self-updated, `sudo` is **not** used and the directory is added to `PATH`. Defaults to `/usr/local/bin` (existing behaviour). | No       | `` (uses `/usr/local/bin`) |
 | `update-timeout-seconds` | Maximum time to allow an existing `wfctl` binary to self-update before falling back to release download. | No | `300` |
@@ -73,6 +74,34 @@ The action will download `wfctl` directly into the specified directory, `chmod +
 ## Caching
 
 Downloaded binaries are cached using the immutable `actions/cache` v5.1.0 commit keyed on version, OS, and architecture, under `RUNNER_TOOL_CACHE` (or `RUNNER_TEMP` if unset). Subsequent runs with the same version can skip the binary download but re-fetch the selected release checksum. Each cold download uses its own temporary directory; complete verified bytes are staged atomically into the cache.
+
+### Disable shared cache for trusted qualification and release
+
+Set `use-cache: false` with an explicit `version`, a job-owned `install-dir`,
+and the independently reviewed platform `expected-sha256`. The action skips
+`actions/cache` entirely (both restore and post-job save), never reads the
+existing runner tool cache, and downloads into a newly created directory under
+`RUNNER_TEMP`. Only the verified bytes are installed and executed. Successful
+installation removes its exact fresh staging file and directory without pruning
+any existing caches. If a failure occurs, invocation-owned scratch may remain
+in runner temporary storage for normal runner cleanup; it is never submitted to
+Actions cache by this action. Uncached mode requires the runner-provided
+`RUNNER_TEMP` to be an existing physical absolute directory (no symlink,
+relative path, or path alias). It verifies the root and fresh child directory
+identities before cleanup. This assumes a trusted hosted runner or equivalently
+controlled runner; it does not defend against an actively hostile same-user
+process changing filesystem state concurrently. The default `true` retains prior behavior;
+anything other than the exact strings `true` and `false` fails closed.
+
+This is an action-level opt-out, not a change to cache authorization for other
+steps in the calling workflow.
+
+The ordinary public CI workflow also runs the exact checked-out composite on
+Ubuntu and macOS hosted runners with this mode, an immutable release and an
+independently pinned platform digest. The final independent checksum, version,
+PATH and staging-cleanup check must pass; review the hosted job log for the
+fresh download and absence of a cache restore or post-job save. Legacy default
+cache behavior remains covered by the separate offline tests.
 
 ### Independently pinned release bytes (optional)
 
