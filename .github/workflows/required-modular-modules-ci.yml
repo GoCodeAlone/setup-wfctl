@@ -1,0 +1,323 @@
+name: Modular Modules CI (external)
+
+permissions:
+  contents: read
+
+# Required workflows may ignore this host-only path filter.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['modules/README.md']
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GO_VERSION: '^1.26'
+
+jobs:
+  admission:
+    name: Require exact Modular pull request event
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 1
+    steps:
+      - name: Verify target repo and native candidate identity
+        env:
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/modular
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_REPO" = "$GITHUB_REPOSITORY"
+          test "$PR_BASE_REF" = main
+          test "$GITHUB_BASE_REF" = main
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/pull/$PR_NUMBER/merge"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+  # This job identifies which modules have been modified
+  detect-modules:
+    runs-on: ubuntu-latest
+    needs: [admission]
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      modules: ${{ steps.set-matrix.outputs.modules }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Discover every validated module
+        id: set-matrix
+        run: |
+          set -euo pipefail
+          test -d modules && test ! -L modules || exit 1
+          for required in auth cache database eventbus jsonschema letsencrypt reverseproxy; do
+            test -d "modules/$required" && test ! -L "modules/$required" && test -f "modules/$required/go.mod" && test ! -L "modules/$required/go.mod" || exit 1
+          done
+          ALL_MODULES=()
+          shopt -s nullglob dotglob
+          for path in modules/*; do
+            test ! -L "$path"
+            if [[ -d "$path" ]]; then
+              name=${path#modules/}
+              [[ "$name" =~ ^[a-z][a-z0-9-]*$ ]]
+              test -f "$path/go.mod" && test ! -L "$path/go.mod" || exit 1
+              ALL_MODULES+=("$name")
+            fi
+          done
+          test "${#ALL_MODULES[@]}" -ge 7 && test "${#ALL_MODULES[@]}" -le 32 || exit 1
+          MODULES_JSON=$(printf '%s\n' "${ALL_MODULES[@]}" | LC_ALL=C sort | jq -Rsc 'split("\n") | map(select(length > 0))')
+          {
+            echo "matrix<<EOF"; echo "{\"module\":$MODULES_JSON}"; echo "EOF"
+            echo "modules<<EOF"; echo "$MODULES_JSON"; echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  test-modules:
+    needs: detect-modules
+    runs-on: ubuntu-latest
+    if: ${{ needs.detect-modules.outputs.modules != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{fromJson(needs.detect-modules.outputs.matrix)}}
+    permissions:
+      contents: read
+    
+    name: Test ${{ matrix.module }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: false
+
+      - name: Get dependencies
+        working-directory: modules/${{ matrix.module }}
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Run tests for ${{ matrix.module }}
+        id: test
+        working-directory: modules/${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=1
+          export GORACE=halt_on_error=1
+          if go test -race -v ./... -coverprofile=${{ matrix.module }}-coverage.txt -covermode=atomic; then
+            echo "result=success" >> $GITHUB_OUTPUT
+            echo "::notice title=Test Result for ${{ matrix.module }}::Tests passed"
+          else
+            echo "result=failure" >> $GITHUB_OUTPUT
+            echo "::error title=Test Result for ${{ matrix.module }}::Tests failed"
+            exit 1
+          fi
+
+  # BDD tests moved to dedicated module-bdd matrix job
+
+
+  # This job ensures each module can build properly
+  verify-modules:
+    needs: detect-modules
+    runs-on: ubuntu-latest
+    if: ${{ needs.detect-modules.outputs.modules != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{fromJson(needs.detect-modules.outputs.matrix)}}
+    
+    name: Verify ${{ matrix.module }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: false
+
+      - name: Get dependencies
+        working-directory: modules/${{ matrix.module }}
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Verify ${{ matrix.module }}
+        id: verify
+        working-directory: modules/${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          if go list -e ./... && go vet ./...; then
+            echo "result=success" >> $GITHUB_OUTPUT
+            echo "::notice title=Verify Result for ${{ matrix.module }}::Verification passed"
+          else
+            echo "result=failure" >> $GITHUB_OUTPUT
+            echo "::error title=Verify Result for ${{ matrix.module }}::Verification failed"
+            exit 1
+          fi
+
+  # Lint runs on all modules together for efficiency
+  lint-modules:
+    env:
+      GOTOOLCHAIN: local # Keep the selected lint toolchain exact.
+    runs-on: ubuntu-latest
+    needs: detect-modules
+    if: ${{ needs.detect-modules.outputs.modules != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{fromJson(needs.detect-modules.outputs.matrix)}}
+
+    name: Lint ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Resolve immutable lint baseline
+        id: lint-base
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: bash scripts/resolve-ci-lint-base.sh >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-lint-version
+          cache: false
+
+      - name: golangci-lint
+        id: lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        with:
+          skip-cache: true
+          version-file: ../../.golangci-lint-version
+          working-directory: modules/${{ matrix.module }}
+          args: -c ../../.golangci.github.yml ${{ steps.lint-base.outputs.args }}
+
+      - name: Set lint result
+        run: |
+          if [ "${{ steps.lint.outcome }}" = "success" ]; then
+            echo "result=success" >> $GITHUB_OUTPUT
+            echo "::notice title=Lint Result for ${{ matrix.module }}::Linting passed"
+          else
+            echo "result=failure" >> $GITHUB_OUTPUT
+            echo "::error title=Lint Result for ${{ matrix.module }}::Linting failed"
+            exit 1
+          fi
+
+  # Fail-closed aggregate for all applicable module checks.
+  modules-summary:
+    needs: [admission, test-modules, verify-modules, lint-modules, detect-modules]
+    if: always() && needs.admission.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Summary and required module result gate
+        env:
+          CI_DETECT_RESULT: ${{ needs.detect-modules.result }}
+          CI_MODULES_JSON: ${{ needs.detect-modules.outputs.modules }}
+          CI_MATRIX_JSON: ${{ needs.detect-modules.outputs.matrix }}
+          CI_TEST_RESULT: ${{ needs.test-modules.result }}
+          CI_VERIFY_RESULT: ${{ needs.verify-modules.result }}
+          CI_LINT_RESULT: ${{ needs.lint-modules.result }}
+        run: bash scripts/check-module-ci-summary.sh
+
+  external-qualification:
+    name: External Modular modules-ci qualification
+    needs: [admission, detect-modules, test-modules, verify-modules, lint-modules, modules-summary]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every applicable job
+        env:
+          RESULT_0: ${{ needs.admission.result }}
+          RESULT_1: ${{ needs.detect-modules.result }}
+          RESULT_2: ${{ needs.test-modules.result }}
+          RESULT_3: ${{ needs.verify-modules.result }}
+          RESULT_4: ${{ needs.lint-modules.result }}
+          RESULT_5: ${{ needs.modules-summary.result }}
+        run: |
+          set -euo pipefail
+          test "$RESULT_0" = success
+          test "$RESULT_1" = success
+          test "$RESULT_2" = success
+          test "$RESULT_3" = success
+          test "$RESULT_4" = success
+          test "$RESULT_5" = success

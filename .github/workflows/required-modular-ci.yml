@@ -1,0 +1,312 @@
+name: Modular CI (external)
+
+permissions:
+  contents: read
+
+# Required workflows may ignore this host-only path filter.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['modules/README.md']
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GO_VERSION: '^1.26'
+
+jobs:
+  admission:
+    name: Require exact Modular pull request event
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 1
+    steps:
+      - name: Verify target repo and native candidate identity
+        env:
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/modular
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_REPO" = "$GITHUB_REPOSITORY"
+          test "$PR_BASE_REF" = main
+          test "$GITHUB_BASE_REF" = main
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_REF" = "refs/pull/$PR_NUMBER/merge"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: [admission]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Test release source binding (offline)
+        run: bash scripts/test-create-release-tag.sh
+      - name: Test CLI release preparation (offline)
+        run: bash scripts/test-prepare-cli-release.sh
+      - name: Test CLI native artifact custody (offline)
+        run: bash scripts/test-cli-release-artifacts.sh
+      - name: Test published Go proxy verification (offline)
+        run: bash scripts/test-verify-go-proxy-release.sh
+
+      - name: Test reviewed release proposal boundary (offline)
+        run: bash scripts/test-propose-reviewed-release-pr.sh
+
+      - name: Test immutable lint baseline (offline)
+        run: bash scripts/test-resolve-ci-lint-base.sh
+
+      - name: Test required module summary gate (offline)
+        run: bash scripts/test-check-module-ci-summary.sh
+
+      - name: Test release contract classification (offline)
+        run: bash scripts/test-classify-release-contract.sh
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: false
+
+      - name: Get dependencies
+        run: |
+          go mod download
+          go mod verify
+      - name: Run tests with coverage (race)
+        run: |
+          export CGO_ENABLED=1
+          export GORACE=halt_on_error=1
+          go test -race ./... -v
+          go test -race -v -coverprofile=coverage.txt -covermode=atomic -json ./... >> report.json
+      - name: Upload unit coverage artifact
+        # Make the raw Go coverage profile available for the merge job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unit-coverage
+          path: coverage.txt
+          if-no-files-found: error
+          retention-days: 1
+      # Optional floating CTRF executable invocation omitted; preserve raw test JSON.
+      - name: Preserve raw unit test JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unit-raw-test-json
+          path: report.json
+          if-no-files-found: error
+          retention-days: 1
+
+  test-cli:
+    name: Test CLI
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+          cache: false
+
+      - name: Get dependencies
+        run: |
+          cd cmd/modcli
+          go mod download
+          go mod verify
+
+      - name: Run CLI tests with coverage
+        run: |
+          cd cmd/modcli
+          go test ./... -v -coverprofile=cli-coverage.txt -covermode=atomic -json >> cli-report.json
+
+      - name: Test release classification with actual modcli
+        run: |
+          go -C cmd/modcli build -o "$RUNNER_TEMP/modcli-release-classifier"
+          bash scripts/test-classify-release-contract.sh "$RUNNER_TEMP/modcli-release-classifier"
+
+      - name: Upload CLI coverage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cli-coverage
+          path: cmd/modcli/cli-coverage.txt
+          if-no-files-found: error
+          retention-days: 1
+          
+      # Optional floating CTRF executable invocation omitted; preserve raw test JSON.
+      - name: Preserve raw CLI test JSON
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cli-raw-test-json
+          path: cmd/modcli/cli-report.json
+          if-no-files-found: error
+          retention-days: 1
+
+  lint:
+    env:
+      GOTOOLCHAIN: local # Keep the selected lint toolchain exact.
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+
+      - name: Resolve immutable lint baseline
+        id: lint-base
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: bash scripts/resolve-ci-lint-base.sh >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: .go-lint-version
+          cache: false
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+        # See: https://github.com/marketplace/actions/golangci-lint for configuration options
+        with:
+          skip-cache: true
+          version-file: .golangci-lint-version
+          args: -c .golangci.github.yml ${{ steps.lint-base.outputs.args }}
+
+  merge-coverage:
+    name: Merge Unit/CLI/BDD Coverage
+    runs-on: ubuntu-latest
+    needs: [test, test-cli]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoCodeAlone/modular
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact Modular candidate checkout
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PR_BASE_SHA $PR_HEAD_SHA"
+      - name: Download unit coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unit-coverage
+          path: cov-artifacts
+        continue-on-error: true
+      - name: Download cli coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cli-coverage
+          path: cov-artifacts
+        continue-on-error: true
+      - name: Download merged BDD coverage artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: merged-bdd-coverage
+          path: cov-artifacts
+        continue-on-error: true
+      - name: Merge coverage profiles
+        run: |
+          set -e
+          ls -R cov-artifacts || true
+          FILES=()
+          [ -f cov-artifacts/coverage.txt ] && FILES+=(cov-artifacts/coverage.txt) # unit
+          [ -f cov-artifacts/cli-coverage.txt ] && FILES+=(cov-artifacts/cli-coverage.txt) # cli
+          [ -f cov-artifacts/merged-bdd-coverage.txt ] && FILES+=(cov-artifacts/merged-bdd-coverage.txt)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No coverage files found to merge"; exit 0; fi
+          chmod +x scripts/merge-coverprofiles.sh
+          ./scripts/merge-coverprofiles.sh total-coverage.txt "${FILES[@]}"
+          echo "Merged: ${FILES[*]}"
+      - name: Require unit, CLI, and merged coverage profiles
+        run: test -s cov-artifacts/coverage.txt && test -s cov-artifacts/cli-coverage.txt && test -s total-coverage.txt
+      - name: Upload merged total coverage artifact
+        if: success() && hashFiles('total-coverage.txt') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: total-coverage
+          path: total-coverage.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  external-qualification:
+    name: External Modular ci qualification
+    needs: [admission, test, test-cli, lint, merge-coverage]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every applicable job
+        env:
+          RESULT_0: ${{ needs.admission.result }}
+          RESULT_1: ${{ needs.test.result }}
+          RESULT_2: ${{ needs.test-cli.result }}
+          RESULT_3: ${{ needs.lint.result }}
+          RESULT_4: ${{ needs.merge-coverage.result }}
+        run: |
+          set -euo pipefail
+          test "$RESULT_0" = success
+          test "$RESULT_1" = success
+          test "$RESULT_2" = success
+          test "$RESULT_3" = success
+          test "$RESULT_4" = success
