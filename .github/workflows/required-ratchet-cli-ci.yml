@@ -1,0 +1,340 @@
+# External immutable ruleset workflow for Ratchet CLI CI containment recovery.
+# GitHub required-workflow rules ignore event path filters; this target-only
+# path and branch keep the source host's normal CI inert.
+name: Ratchet CLI equivalent CI (external)
+
+on:
+  pull_request:
+    branches: [master]
+    paths: ['internal/releaseguard/workflow_test.go']
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  admission:
+    name: Require exact Ratchet CLI pull request event
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Verify target repo and native candidate identity
+        shell: bash
+        env:
+          PR_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/ratchet-cli
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$PR_BASE_REPO" = "$GITHUB_REPOSITORY"
+          test "$GITHUB_BASE_REF" = master
+          test "$PR_BASE_REF" = master
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 1
+          test "$GITHUB_REF" = "refs/pull/$PR_NUMBER/merge"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Build
+        run: go build ./...
+
+  windows-build:
+    name: Windows Build
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Build Windows binaries
+        run: |
+          out="$(mktemp -d "$RUNNER_TEMP/ratchet-windows-XXXXXX")"
+          GOOS=windows GOARCH=amd64 go build -o "$out/ratchet-windows-amd64.exe" ./cmd/ratchet
+          GOOS=windows GOARCH=arm64 go build -o "$out/ratchet-windows-arm64.exe" ./cmd/ratchet
+
+  windows-release-smoke:
+    name: Windows Release Smoke
+    runs-on: windows-2025
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Build and run Windows command binary
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "ratchet-release-smoke"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $exe = Join-Path $out "ratchet.exe"
+          go build -o $exe ./cmd/ratchet
+          & $exe --version
+          & $exe help
+
+  release-check:
+    name: Release Check
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: GoReleaser check
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: "~> v2"
+          args: check
+      - name: GoReleaser snapshot
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean --skip=publish
+      - name: Check release artifacts
+        run: scripts/check-release-artifacts.sh --manifest-only dist
+      - name: Upload snapshot dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ratchet-snapshot-dist
+          path: dist
+
+  tui-smoke:
+    name: TUI Smoke
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Run untagged smoke tests
+        run: go test ./cmd/ratchet ./internal/tui -run 'HarnessSmoke|TUIBinarySmoke|StartupSmoke' -count=1 -timeout=10m
+      - name: Run tagged client smoke tests
+        run: go test -tags tui_smoke ./internal/client -run 'ConnectSmokeUnix' -count=1
+      - name: Run tagged daemon smoke tests
+        run: go test -tags tui_smoke ./internal/daemon -run 'SmokeService|ListJobs' -count=1
+      - name: Run production provider durability smoke
+        run: go test ./cmd/ratchet -run 'HarnessSmokeDurableProviderSaveRestart' -count=1 -timeout=12m
+      - name: Run production provider downgrade smoke
+        shell: bash
+        env:
+          RATCHET_DOWNGRADE_BASE_SHA: 8cb5602166ffe529a0f05101dff583bad0919415
+        run: |
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          if ! go test -json ./cmd/ratchet -run '^TestHarnessSmokeDurableProviderDowngrade$' -count=1 -timeout=12m >"$log"; then
+            jq -c 'select(.Action == "fail" or .Action == "skip") | {Action,Package,Elapsed}' "$log" >&2 || true
+            exit 1
+          fi
+          jq -e 'select(.Action == "pass" and .Test == "TestHarnessSmokeDurableProviderDowngrade")' "$log" >/dev/null
+
+  windows-conpty-smoke:
+    name: Windows ConPTY Smoke
+    runs-on: windows-2025
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Run Windows ACP background persistence tests
+        run: go test ./internal/acpclient -run '^TestBackgroundWindows' -count=1
+      - name: Run ACP client lifecycle smoke
+        run: go test ./internal/acpclient -run '^TestACPClientLifecycleBinarySmoke' -count=1 -timeout=5m
+      - name: Run Windows managed policy security tests
+        run: go test ./internal/hooks -run 'Managed|SecurePolicy' -count=1
+      - name: Run Windows daemon lock tests
+        run: go test ./internal/daemon -run 'DaemonLock' -count=1
+      - name: Run Windows daemon restart smoke
+        run: go test ./cmd/ratchet -run '^TestHarnessSmokeDaemonRestartWaitsForReplacement$' -count=1 -timeout=5m
+      - name: Run Windows nested build process tree tests
+        run: go test ./cmd/ratchet-tui-smoke -run 'TestBoundedCommandKillsProcessTree|TestBoundedCommandRedactsEnvironment' -count=1 -timeout=30s
+      - name: Run Windows ConPTY provider save
+        run: go test -tags tui_smoke ./internal/tui -run 'WindowsConPTYProviderSave' -count=1 -timeout=10m
+      - name: Run Windows ConPTY smoke tests
+        run: go test -tags tui_smoke ./internal/client ./internal/daemon ./internal/tui -run 'ConnectSmokeLoopback|SmokeServiceLoopback|WindowsConPTY' -count=1 -timeout=10m
+
+  tap-preflight:
+    name: Tap Preflight
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Clone Homebrew tap
+        run: gh repo clone GoCodeAlone/homebrew-tap "$RUNNER_TEMP/homebrew-tap"
+      - name: Run tap preflight
+        run: |
+          RATCHET_RELEASE_GUARD_MODE=tap-preflight \
+            RATCHET_RELEASE_GUARD_TAP="$RUNNER_TEMP/homebrew-tap" \
+            go test -count=1 ./internal/releaseguard -run TestTapPreflight
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    needs: [admission, build]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Run ACP client binary smoke
+        run: go test ./cmd/ratchet -run '^TestACPClientExecBinarySmoke$' -count=1 -timeout=10m
+      - name: Run ACP client lifecycle smoke
+        run: go test ./internal/acpclient -run '^TestACPClientLifecycleBinarySmoke' -count=1 -timeout=5m
+      - name: Test with race detector
+        run: go test -race -coverprofile=coverage.out -covermode=atomic -skip '^(TestACPClientExecBinarySmoke|TestACPClientLifecycleBinarySmoke)' ./...
+      - name: Require race coverage profile
+        run: |
+          test -s coverage.out
+          test "$(head -n 1 coverage.out)" = 'mode: atomic'
+          test "$(wc -l < coverage.out)" -gt 1
+          go tool cover -func=coverage.out >/dev/null
+      - name: Upload race coverage artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ratchet-race-coverage
+          path: coverage.out
+          if-no-files-found: error
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.11.3
+
+  vet:
+    name: Vet
+    runs-on: ubuntu-latest
+    needs: [admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: GoCodeAlone/ratchet-cli
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.5"
+          cache: false
+      - name: Go vet
+        run: go vet ./...
