@@ -37,6 +37,11 @@ inputs:
     description: 'Maximum time for curl to establish a connection.'
     required: false
     default: '30'
+outputs:
+  version:
+    description: 'Concrete wfctl version confirmed by final installation verification.'
+    value: ${{ steps.verified.outputs.version }}
+
 runs:
   using: 'composite'
   steps:
@@ -458,6 +463,7 @@ runs:
         esac
         printf '%s\n' "${INSTALL_DIR}" >> "$GITHUB_PATH"
     - name: Verify installation
+      id: verified
       shell: bash
       env:
         TARGET_VERSION: ${{ steps.version.outputs.version }}
@@ -497,3 +503,4 @@ runs:
           exit 1
         fi
         echo "Verified wfctl ${actual_version} from ${WFCTL_BIN}"
+        printf 'version=%s\n' "${actual_version}" >> "$GITHUB_OUTPUT"

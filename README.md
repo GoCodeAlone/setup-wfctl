@@ -156,6 +156,26 @@ without sudo, and adds that directory to `GITHUB_PATH`. It does not self-update
 an existing binary in this mode (regardless of `skip-update`) and refuses a
 symlink destination or an unexpected `PATH` binary at final verification. Choose a writable job-owned directory, not a shared mutable binary location. Relative paths and literal shell metacharacters are supported as data; colon, carriage return and newline are refused because they cannot be represented as a single PATH entry.
 
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `version` | Concrete version confirmed by final installation verification. With explicit `install-dir`, this identifies the checksum-verified installed release, including when `version: latest` was requested. |
+
+Use the action step ID to consume the verified version without another release lookup:
+
+```yaml
+- uses: GoCodeAlone/setup-wfctl@v1
+  id: wfctl
+  with:
+    version: latest
+    install-dir: ${{ runner.temp }}/wfctl-bin
+- name: Print verified Workflow version
+  env:
+    WORKFLOW_VERSION: ${{ steps.wfctl.outputs.version }}
+  run: printf '%s\n' "$WORKFLOW_VERSION"
+```
+
 ## Verification
 
 When `version: latest` is used, the action resolves and prints the concrete

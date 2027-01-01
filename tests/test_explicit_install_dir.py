@@ -54,6 +54,12 @@ class ExplicitDirectoryTests(unittest.TestCase):
         self.assertEqual(list(self.scratch.iterdir()), [], "version scratch leaked")
         return result
 
+    def test_verified_version_output_contract(self):
+        action = ACTION.read_text()
+        self.assertIn("\noutputs:\n  version:\n", action)
+        self.assertIn("    value: ${{ steps.verified.outputs.version }}\n", action)
+        self.assertIn("    - name: Verify installation\n      id: verified\n", action)
+
     def test_explicit_directory_always_selects_verified_install(self):
         # Global or local artifacts claim the exact requested version, but
         # explicit custody must not execute or trust either by version alone.
@@ -89,6 +95,7 @@ class ExplicitDirectoryTests(unittest.TestCase):
                 result = self.step("Verify installation", path=path, use_existing=reused)
                 self.assertNotEqual(result.returncode, 0, "unverified explicit PATH accepted")
                 self.assertFalse(self.events.exists(), "binary executed before authority check")
+                self.assertFalse(self.output.exists(), "unverified version published")
 
     def test_explicit_final_only_verified_local_binary_runs(self):
         local = self.binary(self.local, TARGET)
@@ -96,6 +103,7 @@ class ExplicitDirectoryTests(unittest.TestCase):
         result = self.step("Verify installation", path=[self.local, self.shared])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.events.read_text(), f"{local} version\n")
+        self.assertEqual(self.output.read_text(), f"version={TARGET}\n")
         local.unlink()
         result = self.step("Verify installation", path=[self.local, self.shared])
         self.assertNotEqual(result.returncode, 0)
@@ -114,6 +122,7 @@ class ExplicitDirectoryTests(unittest.TestCase):
         result = self.step("Verify installation", path=[self.local, self.shared])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(str(self.local / "wfctl"), self.events.read_text())
+        self.assertFalse(self.output.exists(), "mismatched version published")
 
 
 if __name__ == "__main__":
