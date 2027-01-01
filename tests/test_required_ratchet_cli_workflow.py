@@ -74,6 +74,13 @@ class TestRequiredRatchetCLIWorkflow(unittest.TestCase):
         for action in re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", self.source):
             self.assertRegex(action, r"^[^@\s]+@[0-9a-f]{40}$")
 
+    def test_compatible_release_tool_versions(self):
+        release = self.jobs["release-check"]
+        self.assertEqual(release.count('version: "v2.20.7"'), 2)
+        self.assertNotIn("~> v2", release)
+        self.assertIn("version: v2.16.0", self.jobs["lint"])
+        self.assertNotIn("v2.11.3", self.jobs["lint"])
+
     def test_coverage_preserved_without_external_execution(self):
         self.assertNotIn("codecov", self.source.lower())
         self.assertNotRegex(self.source, r"(?m)^\s*[^#\n]*:\s*write\s*$")
